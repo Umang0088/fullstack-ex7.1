@@ -1,406 +1,123 @@
-/**
- * app.js
- *
- * Complete example: secure money transfer API WITHOUT DB transactions.
- *
- * Key ideas:
- *  - Use atomic conditional updates for balance changes:
- *      User.findOneAndUpdate({ _id, balance: { $gte: amount } }, { $inc: { balance: -amount }})
- *    This ensures we never overdraw in concurrent scenarios.
- *  - Create a Transfer document (idempotencyKey optional) to record intent & status.
- *  - If decrement succeeds but increment fails, attempt compensating increment to rollback.
- *  - If compensation fails, mark transfer as "error" and rely on a reconciliation job
- *    to repair inconsistent transfers later (with safe retries).
- *
- * NOTE: In production:
- *  - Add authentication, TLS, proper logging and observability.
- *  - Use rate-limiting, validations and monitoring/alerts for reconciliation failures.
- */
+// client/src/App.js
 
-require('dotenv').config();
-const express = require('express');
-const bodyParser = require('body-parser');
-const mongoose = require('mongoose');
-const { v4: uuidv4 } = require('uuid');
+import React, { useEffect, useState } from "react";
+import axios from "axios";
 
-const app = express();
-app.use(bodyParser.json());
+const API_URL = "http://localhost:5000/api";
 
-/* -------------------------
-   MongoDB connection
-   ------------------------- */
-const MONGO_URI = process.env.MONGO_URI || 'mongodb://localhost:27017/transfers_demo';
-mongoose.connect(MONGO_URI, { useNewUrlParser: true, useUnifiedTopology: true })
-  .then(() => console.log('MongoDB connected'))
-  .catch(err => { console.error('MongoDB connection error', err); process.exit(1); });
+function App() {
+  const [users, setUsers] = useState([]);
+  const [newUser, setNewUser] = useState({ name: "", balance: "" });
+  const [transfer, setTransfer] = useState({ fromId: "", toId: "", amount: "" });
+  const [message, setMessage] = useState("");
 
-/* -------------------------
-   Schemas / Models
-   ------------------------- */
-const userSchema = new mongoose.Schema({
-  name: { type: String, required: true },
-  balance: { type: Number, required: true, min: 0 },
-}, { timestamps: true });
-
-const transferSchema = new mongoose.Schema({
-  idempotencyKey: { type: String, index: true }, // optional - helps avoid duplicate transfers
-  from: { type: mongoose.Schema.Types.ObjectId, ref: 'User', required: true },
-  to: { type: mongoose.Schema.Types.ObjectId, ref: 'User', required: true },
-  amount: { type: Number, required: true, min: 0.01 },
-  status: { type: String, enum: ['pending','completed','failed','error','cancelled'], default: 'pending' },
-  attempts: { type: Number, default: 0 }, // number of tries to complete
-  lastError: { type: String },
-  meta: { type: Object },
-}, { timestamps: true });
-
-transferSchema.index({ idempotencyKey: 1 }, { unique: true, sparse: true });
-
-const User = mongoose.model('User', userSchema);
-const Transfer = mongoose.model('Transfer', transferSchema);
-
-/* -------------------------
-   Utility functions
-   ------------------------- */
-
-/**
- * sleep - async delay
- */
-const sleep = (ms) => new Promise(r => setTimeout(r, ms));
-
-/**
- * safeDecrement: atomically decrement user's balance if they have enough funds.
- * Returns the updated user document on success, or null if insufficient funds / not found.
- */
-async function safeDecrement(userId, amount) {
-  if (amount <= 0) throw new Error('Amount must be positive');
-  const updated = await User.findOneAndUpdate(
-    { _id: userId, balance: { $gte: amount } },
-    { $inc: { balance: -amount } },
-    { new: true }
-  ).exec();
-  return updated; // null if no match or insuf funds
-}
-
-/**
- * safeIncrement: atomically increment user's balance.
- * Returns the updated user document on success.
- */
-async function safeIncrement(userId, amount) {
-  if (amount <= 0) throw new Error('Amount must be positive');
-  const updated = await User.findByIdAndUpdate(
-    userId,
-    { $inc: { balance: amount } },
-    { new: true }
-  ).exec();
-  return updated;
-}
-
-/**
- * attemptCompensate: try to roll back a decrement by incrementing the sender.
- * Retries a few times with backoff.
- */
-async function attemptCompensate(senderId, amount, maxRetries = 5) {
-  let attempt = 0;
-  while (attempt < maxRetries) {
+  // Fetch all users
+  const fetchUsers = async () => {
     try {
-      await safeIncrement(senderId, amount);
-      return true;
+      const res = await axios.get(`${API_URL}/users`);
+      setUsers(res.data);
     } catch (err) {
-      attempt++;
-      await sleep(100 * attempt); // simple backoff
+      console.error(err);
     }
-  }
-  return false;
-}
+  };
 
-/* -------------------------
-   Transfer service (core logic)
-   ------------------------- */
-
-/**
- * createAndProcessTransfer - public API to initiate a transfer.
- * Ensures idempotency (if idempotencyKey provided) and uses application-level
- * compensation & reconciliation if partial failure occurs.
- *
- * Params:
- *  { from, to, amount, idempotencyKey (optional), meta (optional) }
- *
- * Returns transfer document.
- */
-async function createAndProcessTransfer({ from, to, amount, idempotencyKey = null, meta = {} }) {
-  if (!from || !to) throw new Error('from and to are required');
-  if (from === to) throw new Error('Cannot transfer to same account');
-  if (!amount || amount <= 0) throw new Error('Amount must be > 0');
-
-  // If idempotencyKey provided, try to find an existing transfer
-  if (idempotencyKey) {
-    const existing = await Transfer.findOne({ idempotencyKey }).exec();
-    if (existing) return existing;
-  }
-
-  const transfer = new Transfer({
-    idempotencyKey,
-    from,
-    to,
-    amount,
-    status: 'pending',
-    meta
-  });
-
-  await transfer.save();
-
-  // Process flow:
-  // 1) Atomically decrement sender if sufficient funds.
-  // 2) Atomically increment receiver.
-  // 3) Mark transfer completed.
-  // 4) If increment fails: attempt compensate (increment sender back). If compensation succeeds -> mark failed.
-  //    If compensate fails -> mark error (requires reconciliation job).
-
-  try {
-    transfer.attempts += 1;
-    await transfer.save();
-
-    // Step 1: Decrement sender safely
-    const senderAfter = await safeDecrement(from, amount);
-    if (!senderAfter) {
-      transfer.status = 'failed';
-      transfer.lastError = 'Insufficient funds or sender not found';
-      await transfer.save();
-      return transfer;
-    }
-
-    // Step 2: Increment receiver
+  // Add new user
+  const handleAddUser = async (e) => {
+    e.preventDefault();
     try {
-      const receiverAfter = await safeIncrement(to, amount);
-      if (!receiverAfter) {
-        // This is unlikely unless receiver not found — handle as failure
-        throw new Error('Receiver not found or increment returned null');
-      }
-      // Success: mark completed
-      transfer.status = 'completed';
-      transfer.lastError = null;
-      await transfer.save();
-      return transfer;
-    } catch (incErr) {
-      // Increment failed after we've already decremented sender -> attempt compensation
-      transfer.lastError = `Increment to receiver failed: ${incErr.message}`;
-      await transfer.save();
-
-      const compensated = await attemptCompensate(from, amount, 5);
-      if (compensated) {
-        transfer.status = 'failed';
-        transfer.lastError = `${transfer.lastError} | compensated success`;
-        await transfer.save();
-        return transfer;
-      } else {
-        // Compensation failed — critical: mark as error for manual/reconciliation
-        transfer.status = 'error';
-        transfer.lastError = `${transfer.lastError} | compensation failed`;
-        await transfer.save();
-        // In production, alert/monitoring must notify ops team.
-        return transfer;
-      }
-    }
-
-  } catch (err) {
-    // Any unexpected error — mark as error for reconciliation
-    transfer.status = 'error';
-    transfer.lastError = `Processing error: ${err.message}`;
-    await transfer.save();
-    return transfer;
-  }
-}
-
-/* -------------------------
-   Reconciliation job
-   ------------------------- */
-/**
- * reconciliationWorker:
- * Periodically looks at transfers with status 'error' or long-pending and
- * tries to complete/repair them using safe operations and idempotency.
- */
-async function reconciliationWorker() {
-  console.log('Reconcilier: scanning for problematic transfers...');
-  // 1) Transfers in 'pending' or 'error' status that are older than some threshold
-  const threshold = new Date(Date.now() - 1000 * 60 * 2); // 2 minutes
-  const problematic = await Transfer.find({
-    status: { $in: ['pending', 'error'] },
-    updatedAt: { $lte: threshold },
-  }).limit(20).exec();
-
-  for (const t of problematic) {
-    console.log('Reconciling transfer', t._id.toString(), 'status', t.status);
-    try {
-      // If pending: maybe decrement never happened; check and try again
-      if (t.status === 'pending') {
-        // Check if sender's balance seems already decremented by separately inspecting transfer attempts or audit info.
-        // We'll try the safe path: try to perform entire processing again but guard using attempts and idempotency
-        if (t.attempts > 10) {
-          console.warn('Too many attempts for', t._id.toString(), '- escalating');
-          continue;
-        }
-        t.attempts += 1;
-        await t.save();
-        await createAndProcessTransfer({ from: t.from, to: t.to, amount: t.amount, idempotencyKey: t.idempotencyKey, meta: t.meta });
-        continue;
-      }
-
-      // If error: could be partial (decrement done but increment failed) -> check balances heuristically:
-      if (t.status === 'error') {
-        // Check whether recipient already has the funds by comparing balances is not trivial; we rely on the logic below:
-        // Approach: attempt to increment recipient with idempotency guard: if previously incremented, transfer status may already be 'completed'.
-        // We'll attempt to compensate (increment sender) ONLY if we are sure decrement happened and increment didn't.
-        // Because this is complex, we'll simply try the same processing again (safeDecrement will fail if sender lacks).
-        if (t.attempts > 10) {
-          console.warn('Too many attempts for error transfer', t._id.toString());
-          continue;
-        }
-        t.attempts += 1;
-        await t.save();
-        const fresh = await Transfer.findById(t._id).exec();
-        if (fresh.status === 'completed') continue;
-        // Try once more: if sender has enough, this will decrement (but must not double-debit an already-decremented sender)
-        // We must be careful: if the sender was already decremented earlier, safeDecrement would likely fail (because money already removed).
-        // So we need to check: do a simple compensating attempt: increment to receiver if it's safe (but we don't know).
-        // Best practical strategy: alert ops + leave for manual reconciliation if state ambiguous.
-        // Here we'll try a best-effort: attempt increment of receiver and if that succeeds, mark completed.
-        try {
-          const inc = await safeIncrement(t.to, t.amount);
-          if (inc) {
-            fresh.status = 'completed';
-            fresh.lastError = 'Reconciler: incremented receiver';
-            await fresh.save();
-            continue;
-          }
-        } catch (err) {
-          // if increment fails, try to compensate sender
-          console.warn('Reconciler increment failed for', t._id.toString(), err.message);
-        }
-        // If no automated fix possible, keep in error and log for manual action.
-        fresh.lastError = (fresh.lastError || '') + ' | reconciler: no automatic fix';
-        await fresh.save();
-      }
-
+      await axios.post(`${API_URL}/users`, newUser);
+      setNewUser({ name: "", balance: "" });
+      fetchUsers();
+      setMessage("User added successfully!");
     } catch (err) {
-      console.error('Error reconciling transfer', t._id.toString(), err);
+      setMessage("Error adding user");
     }
-  }
+  };
+
+  // Transfer money
+  const handleTransfer = async (e) => {
+    e.preventDefault();
+    try {
+      const res = await axios.post(`${API_URL}/transfer`, transfer);
+      setMessage(res.data.message);
+      fetchUsers();
+    } catch (err) {
+      setMessage(err.response?.data?.error || "Error making transfer");
+    }
+  };
+
+  useEffect(() => {
+    fetchUsers();
+  }, []);
+
+  return (
+    <div style={styles.container}>
+      <h1>💸 Money Transfer App</h1>
+
+      <div style={styles.section}>
+        <h2>👥 Users</h2>
+        <ul>
+          {users.map((u) => (
+            <li key={u.id}>
+              {u.name} — Balance: ₹{u.balance}
+            </li>
+          ))}
+        </ul>
+      </div>
+
+      <div style={styles.section}>
+        <h2>Add User</h2>
+        <form onSubmit={handleAddUser}>
+          <input
+            type="text"
+            placeholder="Name"
+            value={newUser.name}
+            onChange={(e) => setNewUser({ ...newUser, name: e.target.value })}
+          />
+          <input
+            type="number"
+            placeholder="Balance"
+            value={newUser.balance}
+            onChange={(e) => setNewUser({ ...newUser, balance: e.target.value })}
+          />
+          <button type="submit">Add</button>
+        </form>
+      </div>
+
+      <div style={styles.section}>
+        <h2>Transfer Money</h2>
+        <form onSubmit={handleTransfer}>
+          <input
+            type="number"
+            placeholder="From User ID"
+            value={transfer.fromId}
+            onChange={(e) => setTransfer({ ...transfer, fromId: e.target.value })}
+          />
+          <input
+            type="number"
+            placeholder="To User ID"
+            value={transfer.toId}
+            onChange={(e) => setTransfer({ ...transfer, toId: e.target.value })}
+          />
+          <input
+            type="number"
+            placeholder="Amount"
+            value={transfer.amount}
+            onChange={(e) => setTransfer({ ...transfer, amount: e.target.value })}
+          />
+          <button type="submit">Transfer</button>
+        </form>
+      </div>
+
+      {message && <p style={{ color: "green" }}>{message}</p>}
+    </div>
+  );
 }
 
-/* Start periodic reconciliation every 60 seconds */
-setInterval(() => {
-  reconciliationWorker().catch(err => console.error('Reconcilier top-level error', err));
-}, 60 * 1000);
+// Simple inline styles
+const styles = {
+  container: { maxWidth: "600px", margin: "40px auto", fontFamily: "Arial" },
+  section: { marginBottom: "30px" },
+};
 
-/* -------------------------
-   HTTP Endpoints
-   ------------------------- */
-
-/**
- * POST /users
- * create user with starting balance
- * body: { name, balance }
- */
-app.post('/users', async (req, res) => {
-  try {
-    const { name, balance } = req.body;
-    if (!name) return res.status(400).json({ error: 'name required' });
-    if (balance == null || balance < 0) return res.status(400).json({ error: 'balance must be >= 0' });
-    const u = new User({ name, balance });
-    await u.save();
-    res.json(u);
-  } catch (err) {
-    res.status(500).json({ error: err.message });
-  }
-});
-
-/**
- * GET /users/:id
- */
-app.get('/users/:id', async (req, res) => {
-  try {
-    const u = await User.findById(req.params.id).exec();
-    if (!u) return res.status(404).json({ error: 'user not found' });
-    res.json(u);
-  } catch (err) {
-    res.status(500).json({ error: err.message });
-  }
-});
-
-/**
- * POST /transfer
- * body: { from, to, amount, idempotencyKey (optional) }
- */
-app.post('/transfer', async (req, res) => {
-  try {
-    const { from, to, amount } = req.body;
-    let { idempotencyKey } = req.body;
-    if (!idempotencyKey) idempotencyKey = null;
-
-    if (!from || !to || amount == null) {
-      return res.status(400).json({ error: 'from, to, amount required' });
-    }
-
-    const transfer = await createAndProcessTransfer({ from, to, amount: Number(amount), idempotencyKey });
-    res.json(transfer);
-  } catch (err) {
-    // If idempotency key duplicates, the model throws a unique constraint error; handle gracefully:
-    if (err.code === 11000 && err.keyPattern && err.keyPattern.idempotencyKey) {
-      const existing = await Transfer.findOne({ idempotencyKey: req.body.idempotencyKey }).exec();
-      return res.json(existing);
-    }
-    res.status(500).json({ error: err.message });
-  }
-});
-
-/**
- * GET /transfers/:id
- */
-app.get('/transfers/:id', async (req, res) => {
-  try {
-    const t = await Transfer.findById(req.params.id).populate('from to').exec();
-    if (!t) return res.status(404).json({ error: 'transfer not found' });
-    res.json(t);
-  } catch (err) {
-    res.status(500).json({ error: err.message });
-  }
-});
-
-/**
- * GET /transfers?status=...
- */
-app.get('/transfers', async (req, res) => {
-  try {
-    const q = {};
-    if (req.query.status) q.status = req.query.status;
-    const transfers = await Transfer.find(q).limit(200).exec();
-    res.json(transfers);
-  } catch (err) {
-    res.status(500).json({ error: err.message });
-  }
-});
-
-/* -------------------------
-   Basic bootstrap helpers (create sample users)
-   ------------------------- */
-app.post('/bootstrap', async (req, res) => {
-  try {
-    await User.deleteMany({});
-    await Transfer.deleteMany({});
-    const a = new User({ name: 'Alice', balance: 1000 });
-    const b = new User({ name: 'Bob', balance: 500 });
-    await a.save();
-    await b.save();
-    res.json({ a, b });
-  } catch (err) {
-    res.status(500).json({ error: err.message });
-  }
-});
-
-/* -------------------------
-   Start server
-   ------------------------- */
-const PORT = process.env.PORT || 3000;
-app.listen(PORT, () => {
-  console.log(`Server listening on port ${PORT}`);
-});
+export default App;
